@@ -113,6 +113,8 @@
   #rsel { padding: 9px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); font: .95rem system-ui, sans-serif; min-width: 18rem; max-width: 100%; }
   .runtable td:nth-child(3) { overflow-wrap: anywhere; }
   .sktable tr.skp td { color: var(--muted); font-style: italic; }
+  #sharelink { flex: 1; min-width: 16rem; padding: 9px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--ink); font: .9rem system-ui, sans-serif; }
+  #sharemsg.err { color: #c0392b; }
 </style>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>📊</text></svg>">
 </head>
@@ -123,7 +125,7 @@
   <p class="print-only" id="print-head"></p>
 
   <section class="panel" id="login">
-    <p class="ui">Bitte melde dich an, um die Live-Auswertung zu sehen.</p>
+    <p class="ui">Bitte melde dich an, um die Live-Auswertung zu sehen. Gäste öffnen stattdessen den Freigabe-Link, den sie erhalten haben (kein Passwort nötig).</p>
     <div class="row">
       <input type="email" id="email" placeholder="E-Mail" autocomplete="username" aria-label="E-Mail">
       <input type="password" id="pw" placeholder="Passwort" autocomplete="current-password" aria-label="Passwort">
@@ -131,11 +133,13 @@
       <span id="status" role="status"></span>
     </div>
   </section>
+  <section class="panel" id="guestmsg" hidden><p class="ui" id="guesttext"></p></section>
   <section class="panel" id="live" hidden>
     <div class="row">
       <span id="count" class="ui">Verbinde …</span>
       <button type="button" id="pdf" title="Öffnet den Druckdialog. Dort als Ziel „Als PDF speichern“ wählen.">Als PDF speichern</button>
       <button type="button" id="logout">Abmelden</button>
+      <button type="button" id="ownerlogin" hidden>Als Besitzer anmelden</button>
     </div>
     <div class="row sub">
       <button type="button" id="viewAll" class="seg on">Übersicht</button>
@@ -145,6 +149,14 @@
       <button type="button" id="rprev" aria-label="Vorheriger Durchlauf">‹</button>
       <select id="rsel" aria-label="Durchlauf wählen"></select>
       <button type="button" id="rnext" aria-label="Nächster Durchlauf">›</button>
+    </div>
+    <div class="row sub" id="sharebar" hidden>
+      <span class="ui">Gast-Link:</span>
+      <input type="text" id="sharelink" readonly placeholder="Noch kein Link erstellt" aria-label="Gast-Link">
+      <button type="button" id="sharecopy">Kopieren</button>
+      <button type="button" id="sharenew">Neuen Link erstellen</button>
+      <button type="button" id="shareoff">Zugang sperren</button>
+      <span id="sharemsg" class="ui" role="status"></span>
     </div>
   </section>
 
@@ -759,26 +771,59 @@ render();
 </script>
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
-import { getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
-import { getFirestore, collection, onSnapshot } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+import { getAuth, signInWithEmailAndPassword, signInAnonymously, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+import { getFirestore, collection, onSnapshot, doc, getDoc, setDoc, deleteDoc, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import { firebaseConfig } from "./firebase-config.js";
 
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app), db = getFirestore(app);
 const byId = id => document.getElementById(id);
+// Gast-Zugang: Der Link enthält einen geheimen Schlüssel hinter dem #, z. B. statistik.html#share=AbC123…
+let token = (location.hash.match(/share=([A-Za-z0-9_-]{20,})/) || [])[1] || null;
 let unsub = null;
+const linkFor = t => location.origin + location.pathname + "#share=" + t;
+const guestMessage = text => { byId("guestmsg").hidden = !text; byId("guesttext").textContent = text || ""; };
 
-onAuthStateChanged(auth, user => {
-  byId("login").hidden = !!user;
-  byId("live").hidden = !user;
+onAuthStateChanged(auth, async user => {
   if (unsub) { unsub(); unsub = null; }
-  if (!user) { window.setData([]); return; }
+  if (!user) {
+    byId("live").hidden = true;
+    window.setData([]);
+    if (token) {       // Gast mit Link: anonyme Anmeldung, kein Passwort nötig
+      byId("login").hidden = true;
+      guestMessage("Zugang wird geprüft …");
+      try { await signInAnonymously(auth); }
+      catch (e) { console.error(e); guestMessage("Der Gast-Zugang ist nicht möglich. Bitte informiere den Besitzer der Statistik."); }
+    } else { guestMessage(""); byId("login").hidden = false; }
+    return;
+  }
+  const guest = user.isAnonymous;
+  byId("login").hidden = true;
+  guestMessage("");
+  byId("live").hidden = false;
+  byId("logout").hidden = guest;
+  byId("ownerlogin").hidden = !guest;
+  byId("sharebar").hidden = guest;
+  byId("count").textContent = "Verbinde …";
+  if (guest && token) {
+    try { await setDoc(doc(db, "viewers", user.uid), { token }); }
+    catch (e) {
+      console.error(e);
+      byId("live").hidden = true;
+      guestMessage("Dieser Link ist nicht (mehr) gültig. Bitte frage nach einem neuen Link.");
+      return;
+    }
+  }
   unsub = onSnapshot(collection(db, "responses"), snap => {
     window.setData(snap.docs.map(d => d.data()));
-    byId("count").textContent = snap.size + " Antworten (live)";
+    byId("count").textContent = snap.size + " Antworten (live)" + (guest ? " · Gast-Ansicht" : "");
   }, () => {
-    byId("count").textContent = "Kein Zugriff. Prüfe die Regeln und die E-Mail-Adresse.";
+    if (guest) {
+      byId("live").hidden = true; window.setData([]);
+      guestMessage("Kein Zugriff: Der Link ist nicht (mehr) gültig. Bitte frage nach einem neuen Link.");
+    } else byId("count").textContent = "Kein Zugriff. Prüfe die Regeln und die E-Mail-Adresse.";
   });
+  if (!guest) loadShare();
 });
 
 async function login() {
@@ -790,6 +835,45 @@ async function login() {
 byId("loginBtn").addEventListener("click", login);
 byId("pw").addEventListener("keydown", e => { if (e.key === "Enter") login(); });
 byId("logout").addEventListener("click", () => signOut(auth));
+byId("ownerlogin").addEventListener("click", () => {   // Gast möchte sich als Besitzer anmelden
+  token = null;
+  history.replaceState(null, "", location.pathname + location.search);
+  signOut(auth);
+});
+
+// ---------- Gast-Link verwalten (nur Besitzer) ----------
+const shareMsg = (t, err) => { const m = byId("sharemsg"); m.textContent = t; m.className = "ui" + (err ? " err" : ""); };
+async function loadShare() {
+  try {
+    const s = await getDoc(doc(db, "config", "share"));
+    byId("sharelink").value = s.exists() ? linkFor(s.data().token) : "";
+    shareMsg(s.exists() ? "" : "Kein Gast-Link aktiv.");
+  } catch (e) { console.error(e); shareMsg("Gast-Link konnte nicht geladen werden (neue Regeln veröffentlicht?).", true); }
+}
+function newToken() {
+  const b = crypto.getRandomValues(new Uint8Array(24));
+  return btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+byId("sharenew").addEventListener("click", async () => {
+  if (byId("sharelink").value && !confirm("Ein neuer Link macht den bisherigen Link sofort ungültig. Fortfahren?")) return;
+  try {
+    const t = newToken();
+    await setDoc(doc(db, "config", "share"), { token: t, createdAt: serverTimestamp() });
+    byId("sharelink").value = linkFor(t);
+    shareMsg("Neuer Link erstellt. Ein älterer Link funktioniert nicht mehr.");
+  } catch (e) { console.error(e); shareMsg("Fehler: " + e.message, true); }
+});
+byId("shareoff").addEventListener("click", async () => {
+  if (!confirm("Gast-Zugang sperren? Alle bisherigen Links funktionieren dann nicht mehr.")) return;
+  try { await deleteDoc(doc(db, "config", "share")); byId("sharelink").value = ""; shareMsg("Gast-Zugang gesperrt."); }
+  catch (e) { console.error(e); shareMsg("Fehler: " + e.message, true); }
+});
+byId("sharecopy").addEventListener("click", async () => {
+  const v = byId("sharelink").value;
+  if (!v) return shareMsg("Es gibt noch keinen Link.", true);
+  try { await navigator.clipboard.writeText(v); shareMsg("Link kopiert."); }
+  catch (_) { byId("sharelink").select(); shareMsg("Bitte mit Strg + C kopieren."); }
+});
 </script>
 </body>
 </html>
